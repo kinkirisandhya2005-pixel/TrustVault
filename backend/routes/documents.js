@@ -1,0 +1,1134 @@
+
+console.log("🔥 TRUSTVAULT DOCUMENTS ROUTER LOADED 🔥");
+
+const express = require("express");
+const crypto = require("crypto");
+const fs = require("fs");
+const path = require("path");
+
+const authenticateToken = require("../middleware/auth");
+const upload = require("../middleware/upload");
+const pool = require("../db");
+
+const router = express.Router();
+
+const UPLOAD_DIR = path.resolve(__dirname, "..", "uploads");
+
+if (!fs.existsSync(UPLOAD_DIR)) {
+    fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+}
+
+// ============================================
+// 1. STABLE JSON
+// ============================================
+
+function stableStringify(value) {
+    if (value instanceof Date) {
+        return JSON.stringify(value.toISOString());
+    }
+
+    if (value === null || typeof value !== "object") {
+        return JSON.stringify(value);
+    }
+
+    if (Array.isArray(value)) {
+        return `[${value.map(stableStringify).join(",")}]`;
+    }
+
+    const keys = Object.keys(value).sort();
+
+    return `{${keys.map(key =>
+        `${JSON.stringify(key)}:${stableStringify(value[key])}`
+    ).join(",")}}`;
+}
+
+// ============================================
+// 2. SAFE FILE PATH RESOLVER
+// ============================================
+
+function resolveDocumentPath(storedPath) {
+    if (!storedPath || typeof storedPath !== "string") {
+        throw new Error("Document file path is invalid");
+    }
+
+    // Use only the stored filename, never trust a stored directory.
+    const fileName = path.basename(storedPath);
+    const filePath = path.resolve(UPLOAD_DIR, fileName);
+
+    const relativePath = path.relative(UPLOAD_DIR, filePath);
+
+    if (
+        !fileName ||
+        relativePath.startsWith("..") ||
+        path.isAbsolute(relativePath)
+    ) {
+        throw new Error("Invalid document file path");
+    }
+
+    if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+        throw new Error("Stored document file does not exist");
+    }
+
+    return filePath;
+}
+
+// ============================================
+// 3. AUDIT LOG HELPER
+// ============================================
+
+// If an existing transaction client is supplied,
+// the caller controls BEGIN, COMMIT and ROLLBACK.
+// Otherwise, this function creates its own transaction.
+
+async function createAuditLog(
+    actorId,
+    documentId,
+    action,
+    details = {},
+    existingClient = null
+) {
+    const ownsClient = !existingClient;
+    const client = existingClient || await pool.connect();
+
+    try {
+        if (ownsClient) {
+            await client.query("BEGIN");
+        }
+
+        // Serialize audit-chain writes.
+        await client.query(
+            "SELECT pg_advisory_xact_lock($1)",
+            [20261208]
+        );
+
+        const previousResult = await client.query(
+            `SELECT event_hash
+             FROM public.audit_events
+             ORDER BY id DESC
+             LIMIT 1`
+        );
+
+        const previousHash = previousResult.rows.length
+            ? previousResult.rows[0].event_hash
+            : "GENESIS";
+
+        const timestamp = new Date().toISOString();
+
+        const auditData = {
+            actorId: String(actorId),
+            documentId: String(documentId),
+            action,
+            details,
+            timestamp,
+            previousHash
+        };
+
+        const eventHash = crypto
+            .createHash("sha256")
+            .update(stableStringify(auditData))
+            .digest("hex");
+
+        await client.query(
+            `INSERT INTO public.audit_events
+            (
+                actor_id,
+                document_id,
+                action,
+                details,
+                previous_hash,
+                event_hash,
+                created_at,
+                event_timestamp
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+            [
+                actorId,
+                documentId,
+                action,
+                JSON.stringify(details),
+                previousHash,
+                eventHash,
+                timestamp,
+                timestamp
+            ]
+        );
+
+        if (ownsClient) {
+            await client.query("COMMIT");
+        }
+
+        console.log("AUDIT EVENT:", action);
+        console.log("AUDIT HASH:", eventHash);
+
+    } catch (error) {
+        if (ownsClient) {
+            await client.query("ROLLBACK");
+        }
+
+        console.error("AUDIT ERROR:", error.message);
+        throw error;
+
+    } finally {
+        if (ownsClient) {
+            client.release();
+        }
+    }
+}
+
+// ============================================
+// 4. DATABASE CHECK
+// ============================================
+
+router.get("/db-check", authenticateToken, async (req, res) => {
+    try {
+        const result = await pool.query(`
+            SELECT
+                current_database() AS database_name,
+                current_schema() AS schema_name
+        `);
+
+        return res.json({
+            success: true,
+            database: result.rows[0]
+        });
+
+    } catch (error) {
+        console.error("DB CHECK ERROR:", error.message);
+
+        return res.status(500).json({
+            success: false,
+            message: "Database check failed"
+        });
+    }
+});
+
+// ============================================
+// 5. TEST ROUTE
+// ============================================
+
+router.get("/test", authenticateToken, (req, res) => {
+    return res.json({
+        success: true,
+        message: "TrustVault document API is working",
+        userId: req.user.userId
+    });
+});
+
+// ============================================
+// 6. GET MY DOCUMENTS
+// ============================================
+
+router.get("/", authenticateToken, async (req, res) => {
+    try {
+        const result = await pool.query(
+            `SELECT
+                id,
+                file_name,
+                file_type,
+                file_size,
+                created_at
+             FROM public.documents
+             WHERE owner_id = $1
+             ORDER BY created_at DESC`,
+            [req.user.userId]
+        );
+
+        return res.json({
+            success: true,
+            documents: result.rows
+        });
+
+    } catch (error) {
+        console.error("GET DOCUMENTS ERROR:", error.message);
+
+        return res.status(500).json({
+            success: false,
+            message: "Could not fetch documents"
+        });
+    }
+});
+
+// ============================================
+// 7. SHARED DOCUMENTS
+// ============================================
+
+router.get("/shared", authenticateToken, async (req, res) => {
+    try {
+        const result = await pool.query(
+            `SELECT
+                d.id,
+                d.file_name,
+                d.file_type,
+                d.file_size,
+                d.created_at,
+                u.email AS owner_email,
+                s.permission,
+                s.created_at AS shared_at
+             FROM public.shares s
+             JOIN public.documents d
+                ON d.id = s.document_id
+             JOIN public.users u
+                ON u.id = d.owner_id
+             WHERE s.shared_with = $1
+             AND s.revoked_at IS NULL
+             ORDER BY s.created_at DESC`,
+            [req.user.userId]
+        );
+
+        return res.json({
+            success: true,
+            documents: result.rows
+        });
+
+    } catch (error) {
+        console.error("SHARED DOCUMENTS ERROR:", error.message);
+
+        return res.status(500).json({
+            success: false,
+            message: "Could not fetch shared documents"
+        });
+    }
+});
+
+// ============================================
+// 8. VIEW DOCUMENT
+// ============================================
+
+router.get("/view/:id", authenticateToken, async (req, res) => {
+    try {
+        const result = await pool.query(
+            `SELECT
+                d.id,
+                d.owner_id,
+                d.file_name,
+                d.storage_path,
+                d.file_type,
+                d.file_size
+             FROM public.documents d
+             WHERE d.id = $1
+             AND (
+                d.owner_id = $2
+                OR EXISTS (
+                    SELECT 1
+                    FROM public.shares s
+                    WHERE s.document_id = d.id
+                    AND s.shared_with = $2
+                    AND s.revoked_at IS NULL
+                    AND s.permission IN ('view', 'download')
+                )
+             )`,
+            [req.params.id, req.user.userId]
+        );
+
+        if (!result.rows.length) {
+            return res.status(404).json({
+                success: false,
+                message: "Document not found or access denied"
+            });
+        }
+
+        const document = result.rows[0];
+        const filePath = resolveDocumentPath(document.storage_path);
+
+        // Do not send the document if audit logging fails.
+        await createAuditLog(
+            req.user.userId,
+            document.id,
+            "DOCUMENT_VIEWED",
+            { fileName: document.file_name }
+        );
+
+        return res.sendFile(
+            filePath,
+            {
+                headers: {
+                    "Content-Type":
+                        document.file_type || "application/octet-stream",
+                    "Content-Disposition":
+                        "inline; filename*=UTF-8''" +
+                        encodeURIComponent(document.file_name)
+                }
+            },
+            error => {
+                if (error) {
+                    console.error("VIEW SEND ERROR:", error.message);
+                }
+            }
+        );
+
+    } catch (error) {
+        console.error("VIEW DOCUMENT ERROR:", error.message);
+
+        if (!res.headersSent) {
+            return res.status(500).json({
+                success: false,
+                message: "Could not view document"
+            });
+        }
+    }
+});
+
+// ============================================
+// 9. DOWNLOAD DOCUMENT
+// ============================================
+
+router.get("/download/:id", authenticateToken, async (req, res) => {
+    try {
+        const result = await pool.query(
+            `SELECT
+                d.id,
+                d.owner_id,
+                d.file_name,
+                d.storage_path,
+                d.file_type
+             FROM public.documents d
+             WHERE d.id = $1
+             AND (
+                d.owner_id = $2
+                OR EXISTS (
+                    SELECT 1
+                    FROM public.shares s
+                    WHERE s.document_id = d.id
+                    AND s.shared_with = $2
+                    AND s.revoked_at IS NULL
+                    AND s.permission = 'download'
+                )
+             )`,
+            [req.params.id, req.user.userId]
+        );
+
+        if (!result.rows.length) {
+            return res.status(404).json({
+                success: false,
+                message: "Document not found or download access denied"
+            });
+        }
+
+        const document = result.rows[0];
+        const filePath = resolveDocumentPath(document.storage_path);
+
+        // Do not send the document if audit logging fails.
+        await createAuditLog(
+            req.user.userId,
+            document.id,
+            "DOCUMENT_DOWNLOADED",
+            { fileName: document.file_name }
+        );
+
+        return res.download(
+            filePath,
+            document.file_name,
+            error => {
+                if (error) {
+                    console.error("DOWNLOAD SEND ERROR:", error.message);
+                }
+            }
+        );
+
+    } catch (error) {
+        console.error("DOWNLOAD DOCUMENT ERROR:", error.message);
+
+        if (!res.headersSent) {
+            return res.status(500).json({
+                success: false,
+                message: "Could not download document"
+            });
+        }
+    }
+});
+
+// ============================================
+// 10. UPLOAD DOCUMENT WITH SHA-256 HASH
+// ============================================
+
+router.post(
+    "/upload",
+    authenticateToken,
+    upload.single("document"),
+    async (req, res) => {
+        let client;
+
+        try {
+            if (!req.file) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Please select a document"
+                });
+            }
+
+            const fileBuffer = fs.readFileSync(req.file.path);
+
+            const fileHash = crypto
+                .createHash("sha256")
+                .update(fileBuffer)
+                .digest("hex");
+
+            client = await pool.connect();
+
+            await client.query("BEGIN");
+
+            const documentResult = await client.query(
+                `INSERT INTO public.documents
+                (
+                    owner_id,
+                    file_name,
+                    file_type,
+                    file_size,
+                    storage_path,
+                    file_hash
+                )
+                VALUES ($1, $2, $3, $4, $5, $6)
+                RETURNING
+                    id,
+                    owner_id,
+                    file_name,
+                    file_type,
+                    file_size,
+                    file_hash,
+                    created_at`,
+                [
+                    req.user.userId,
+                    req.file.originalname,
+                    req.file.mimetype,
+                    req.file.size,
+                    req.file.path,
+                    fileHash
+                ]
+            );
+
+            const document = documentResult.rows[0];
+
+            // Audit entry is part of the same transaction.
+            await createAuditLog(
+                req.user.userId,
+                document.id,
+                "DOCUMENT_UPLOADED",
+                {
+                    fileName: document.file_name,
+                    fileHash
+                },
+                client
+            );
+
+            await client.query("COMMIT");
+
+            return res.status(201).json({
+                success: true,
+                message: "Document uploaded successfully",
+                document
+            });
+
+        } catch (error) {
+            if (client) {
+                try {
+                    await client.query("ROLLBACK");
+                } catch (rollbackError) {
+                    console.error("UPLOAD ROLLBACK ERROR:", rollbackError.message);
+                }
+            }
+
+            console.error("UPLOAD ERROR:", error.message);
+
+            if (req.file?.path && fs.existsSync(req.file.path)) {
+                try {
+                    fs.unlinkSync(req.file.path);
+                } catch (fileError) {
+                    console.error("UPLOAD FILE CLEANUP ERROR:", fileError.message);
+                }
+            }
+
+            return res.status(500).json({
+                success: false,
+                message: "Could not upload document"
+            });
+
+        } finally {
+            if (client) {
+                client.release();
+            }
+        }
+    }
+);
+
+// ============================================
+// 11. VERIFY DOCUMENT INTEGRITY
+// ============================================
+
+router.get("/verify/:id", authenticateToken, async (req, res) => {
+    try {
+        const result = await pool.query(
+            `SELECT
+                d.id,
+                d.owner_id,
+                d.file_name,
+                d.storage_path,
+                d.file_hash
+             FROM public.documents d
+             WHERE d.id = $1
+             AND (
+                d.owner_id = $2
+                OR EXISTS (
+                    SELECT 1
+                    FROM public.shares s
+                    WHERE s.document_id = d.id
+                    AND s.shared_with = $2
+                    AND s.revoked_at IS NULL
+                    AND s.permission IN ('view', 'download')
+                )
+             )`,
+            [req.params.id, req.user.userId]
+        );
+
+        if (!result.rows.length) {
+            return res.status(404).json({
+                success: false,
+                message: "Document not found or access denied"
+            });
+        }
+
+        const document = result.rows[0];
+
+        if (!document.file_hash) {
+            return res.status(400).json({
+                success: false,
+                message: "Original SHA-256 hash is missing"
+            });
+        }
+
+        const filePath = resolveDocumentPath(document.storage_path);
+        const fileBuffer = fs.readFileSync(filePath);
+
+        const currentHash = crypto
+            .createHash("sha256")
+            .update(fileBuffer)
+            .digest("hex");
+
+        const isVerified = currentHash === document.file_hash;
+
+        // Audit failure blocks the verification response.
+        await createAuditLog(
+            req.user.userId,
+            document.id,
+            "DOCUMENT_INTEGRITY_CHECKED",
+            {
+                fileName: document.file_name,
+                status: isVerified ? "VERIFIED" : "TAMPERED",
+                originalHash: document.file_hash,
+                currentHash
+            }
+        );
+
+        return res.json({
+            success: true,
+            documentId: document.id,
+            fileName: document.file_name,
+            originalHash: document.file_hash,
+            currentHash,
+            verified: isVerified,
+            status: isVerified ? "VERIFIED" : "TAMPERED",
+            message: isVerified
+                ? "Document integrity verified successfully"
+                : "Document has been modified or tampered with"
+        });
+
+    } catch (error) {
+        console.error("INTEGRITY VERIFICATION ERROR:", error.message);
+
+        return res.status(500).json({
+            success: false,
+            message: "Could not verify document integrity"
+        });
+    }
+});
+
+// ============================================
+// 12. SHARE DOCUMENT
+// ============================================
+
+router.post("/share/:id", authenticateToken, async (req, res) => {
+    let client;
+
+    try {
+        const { email, permission } = req.body;
+
+        const normalizedEmail =
+            typeof email === "string"
+                ? email.trim().toLowerCase()
+                : "";
+
+        const sharedBy = req.user.userId;
+
+        if (
+            !normalizedEmail ||
+            !["view", "download"].includes(permission)
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "Valid email and permission are required"
+            });
+        }
+
+        client = await pool.connect();
+
+        await client.query("BEGIN");
+
+        const document = await client.query(
+            `SELECT id
+             FROM public.documents
+             WHERE id = $1
+             AND owner_id = $2
+             FOR UPDATE`,
+            [req.params.id, sharedBy]
+        );
+
+        if (!document.rows.length) {
+            await client.query("ROLLBACK");
+
+            return res.status(404).json({
+                success: false,
+                message: "Document not found or access denied"
+            });
+        }
+
+        const user = await client.query(
+            `SELECT id
+             FROM public.users
+             WHERE LOWER(email) = $1`,
+            [normalizedEmail]
+        );
+
+        if (!user.rows.length) {
+            await client.query("ROLLBACK");
+
+            return res.status(404).json({
+                success: false,
+                message: "Recipient user not found"
+            });
+        }
+
+        const recipientId = user.rows[0].id;
+
+        if (String(recipientId) === String(sharedBy)) {
+            await client.query("ROLLBACK");
+
+            return res.status(400).json({
+                success: false,
+                message: "You cannot share a document with yourself"
+            });
+        }
+
+        await client.query(
+            `INSERT INTO public.shares
+            (
+                document_id,
+                shared_by,
+                shared_with,
+                permission
+            )
+            VALUES ($1, $2, $3, $4)
+            ON CONFLICT (document_id, shared_with)
+            DO UPDATE SET
+                shared_by = EXCLUDED.shared_by,
+                permission = EXCLUDED.permission,
+                revoked_at = NULL`,
+            [
+                req.params.id,
+                sharedBy,
+                recipientId,
+                permission
+            ]
+        );
+
+        await createAuditLog(
+            sharedBy,
+            req.params.id,
+            "DOCUMENT_SHARED",
+            {
+                email: normalizedEmail,
+                permission
+            },
+            client
+        );
+
+        await client.query("COMMIT");
+
+        return res.json({
+            success: true,
+            message: "Document shared successfully"
+        });
+
+    } catch (error) {
+        if (client) {
+            try {
+                await client.query("ROLLBACK");
+            } catch (rollbackError) {
+                console.error("SHARE ROLLBACK ERROR:", rollbackError.message);
+            }
+        }
+
+        console.error("SHARE ERROR:", error.message);
+
+        return res.status(500).json({
+            success: false,
+            message: "Could not share document"
+        });
+
+    } finally {
+        if (client) {
+            client.release();
+        }
+    }
+});
+
+// ============================================
+// 13. REVOKE ACCESS
+// ============================================
+
+router.post("/revoke/:id", authenticateToken, async (req, res) => {
+    let client;
+
+    try {
+        const normalizedEmail =
+            typeof req.body.email === "string"
+                ? req.body.email.trim().toLowerCase()
+                : "";
+
+        if (!normalizedEmail) {
+            return res.status(400).json({
+                success: false,
+                message: "Recipient email is required"
+            });
+        }
+
+        client = await pool.connect();
+
+        await client.query("BEGIN");
+
+        const document = await client.query(
+            `SELECT id
+             FROM public.documents
+             WHERE id = $1
+             AND owner_id = $2
+             FOR UPDATE`,
+            [req.params.id, req.user.userId]
+        );
+
+        if (!document.rows.length) {
+            await client.query("ROLLBACK");
+
+            return res.status(404).json({
+                success: false,
+                message: "Document not found or access denied"
+            });
+        }
+
+        const user = await client.query(
+            `SELECT id
+             FROM public.users
+             WHERE LOWER(email) = $1`,
+            [normalizedEmail]
+        );
+
+        if (!user.rows.length) {
+            await client.query("ROLLBACK");
+
+            return res.status(404).json({
+                success: false,
+                message: "Recipient user not found"
+            });
+        }
+
+        const revoke = await client.query(
+            `UPDATE public.shares
+             SET revoked_at = NOW()
+             WHERE document_id = $1
+             AND shared_with = $2
+             AND revoked_at IS NULL
+             RETURNING id`,
+            [req.params.id, user.rows[0].id]
+        );
+
+        if (!revoke.rows.length) {
+            await client.query("ROLLBACK");
+
+            return res.status(404).json({
+                success: false,
+                message: "Active share not found"
+            });
+        }
+
+        await createAuditLog(
+            req.user.userId,
+            req.params.id,
+            "DOCUMENT_ACCESS_REVOKED",
+            { email: normalizedEmail },
+            client
+        );
+
+        await client.query("COMMIT");
+
+        return res.json({
+            success: true,
+            message: "Document access revoked successfully"
+        });
+
+    } catch (error) {
+        if (client) {
+            try {
+                await client.query("ROLLBACK");
+            } catch (rollbackError) {
+                console.error("REVOKE ROLLBACK ERROR:", rollbackError.message);
+            }
+        }
+
+        console.error("REVOKE ERROR:", error.message);
+
+        return res.status(500).json({
+            success: false,
+            message: "Could not revoke document access"
+        });
+
+    } finally {
+        if (client) {
+            client.release();
+        }
+    }
+});
+
+// ============================================
+// 14. AUDIT CHECK
+// ============================================
+
+router.get("/audit-check", authenticateToken, (req, res) => {
+    return res.json({
+        success: true,
+        message: "Audit route is working"
+    });
+});
+
+// ============================================
+// 15. AUDIT HISTORY
+// ============================================
+
+router.get("/audit", authenticateToken, async (req, res) => {
+    try {
+        const result = await pool.query(
+            `SELECT
+                a.id,
+                a.actor_id,
+                a.document_id,
+                a.action,
+                a.details,
+                a.created_at,
+                a.previous_hash,
+                a.event_hash,
+                a.event_timestamp
+             FROM public.audit_events a
+             WHERE a.document_id IN (
+                SELECT id
+                FROM public.documents
+                WHERE owner_id = $1
+             )
+             ORDER BY a.id DESC`,
+            [req.user.userId]
+        );
+
+        return res.json({
+            success: true,
+            auditLogs: result.rows
+        });
+
+    } catch (error) {
+        console.error("AUDIT HISTORY ERROR:", error.message);
+
+        return res.status(500).json({
+            success: false,
+            message: "Could not fetch audit history"
+        });
+    }
+});
+
+// ============================================
+// 16. VERIFY AUDIT CHAIN
+// ============================================
+
+router.get("/verify-audit", authenticateToken, async (req, res) => {
+    try {
+        // Read the full chain for verification.
+        // Other users' event details are never returned.
+        const result = await pool.query(
+            `SELECT
+                id,
+                actor_id,
+                document_id,
+                action,
+                details,
+                previous_hash,
+                event_hash,
+                event_timestamp
+             FROM public.audit_events
+             ORDER BY id ASC`
+        );
+
+        const events = result.rows;
+
+        let expectedPreviousHash = "GENESIS";
+
+        let verifiedEvents = 0;
+        let legacyEvents = 0;
+        let tamperedEvents = 0;
+        let brokenLinks = 0;
+
+        const verificationResults = [];
+
+        for (const event of events) {
+            const previousHashValid =
+                event.previous_hash === expectedPreviousHash;
+
+            let eventHashValid = null;
+            let status;
+
+            if (!previousHashValid) {
+                brokenLinks++;
+            }
+
+            if (!event.event_timestamp) {
+                legacyEvents++;
+
+                status = previousHashValid
+                    ? "LEGACY_UNVERIFIABLE"
+                    : "BROKEN_CHAIN";
+
+            } else {
+                // PostgreSQL timestamp values may be returned as Date.
+                // Convert back to the exact ISO format used during hashing.
+                const timestamp =
+                    event.event_timestamp instanceof Date
+                        ? event.event_timestamp.toISOString()
+                        : new Date(event.event_timestamp).toISOString();
+
+                const auditData = {
+                    actorId: String(event.actor_id),
+                    documentId: String(event.document_id),
+                    action: event.action,
+                    details: event.details || {},
+                    timestamp,
+                    previousHash: event.previous_hash
+                };
+
+                const calculatedHash = crypto
+                    .createHash("sha256")
+                    .update(stableStringify(auditData))
+                    .digest("hex");
+
+                eventHashValid =
+                    event.event_hash === calculatedHash;
+
+                if (!previousHashValid) {
+                    tamperedEvents++;
+                    status = "BROKEN_CHAIN";
+
+                } else if (!eventHashValid) {
+                    tamperedEvents++;
+                    status = "TAMPERED";
+
+                } else {
+                    verifiedEvents++;
+                    status = "VERIFIED";
+                }
+            }
+
+            verificationResults.push({
+                id: event.id,
+                action: event.action,
+                document_id: event.document_id,
+                previous_hash_valid: previousHashValid,
+                event_hash_valid: eventHashValid,
+                status
+            });
+
+            expectedPreviousHash = event.event_hash;
+        }
+
+        // Get only this user's owned document IDs.
+        const ownerDocuments = await pool.query(
+            `SELECT id
+             FROM public.documents
+             WHERE owner_id = $1`,
+            [req.user.userId]
+        );
+
+        const ownerIds = new Set(
+            ownerDocuments.rows.map(row => String(row.id))
+        );
+
+        const allLinksValid = brokenLinks === 0;
+
+        const allHashesVerified =
+            verifiedEvents === events.length;
+
+        let overallStatus;
+
+        if (tamperedEvents > 0 || brokenLinks > 0) {
+            overallStatus = "TAMPERED";
+
+        } else if (legacyEvents > 0) {
+            overallStatus = "PARTIALLY_VERIFIED";
+
+        } else {
+            overallStatus = "VERIFIED";
+        }
+
+        // Return detailed results only for this user's documents.
+        const ownerEvents = verificationResults.filter(
+            event => ownerIds.has(String(event.document_id))
+        );
+
+        return res.json({
+            success: true,
+
+            chainVerified:
+                allLinksValid &&
+                tamperedEvents === 0 &&
+                legacyEvents === 0,
+
+            status: overallStatus,
+
+            totalEvents: events.length,
+            verifiedEvents,
+            legacyEvents,
+            tamperedEvents,
+            brokenLinks,
+
+            allLinksValid,
+            allHashesVerified,
+
+            ownerEvents
+        });
+
+    } catch (error) {
+        console.error("AUDIT VERIFICATION ERROR:", error.message);
+
+        return res.status(500).json({
+            success: false,
+            message: "Could not verify audit chain"
+        });
+    }
+});
+
+// ============================================
+// 17. ROUTE LIST
+// ============================================
+
+console.log("DOCUMENT ROUTER MOUNTED:");
+
+console.log(
+    router.stack
+        .filter(layer => layer.route)
+        .map(layer => ({
+            path: layer.route.path,
+            methods: layer.route.methods
+        }))
+);
+
+module.exports = router;

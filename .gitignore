@@ -1,0 +1,13 @@
+node_modules/
+.env
+.env.*
+!.env.example
+backend/uploads/
+uploads/
+frontend/dist/
+*.log
+.vscode/
+.DS_Store
+Thumbs.db
+test-document.pdf
+test-document.txt
