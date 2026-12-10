@@ -1178,12 +1178,30 @@ function App() {
         ) : (
           <div className="document-list">
             {documents.map((doc) => (
-              <div className="document-row" key={doc.id}>
+              <div
+                className="document-row"
+                key={doc.id}
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  flexWrap: "wrap",
+                  gap: "12px",
+                  padding: "18px",
+                  marginBottom: "12px"
+                }}
+              >
                 <div className="document-file-icon">
                   <File size={23} />
                 </div>
 
-                <div className="document-info">
+                <div
+                  className="document-info"
+                  style={{
+                    flex: "1 1 220px",
+                    minWidth: "0",
+                    overflowWrap: "anywhere"
+                  }}
+                >
                   <strong>{doc.file_name}</strong>
                   <span>
                     {doc.file_type || "Document"} ·{" "}
@@ -1198,43 +1216,52 @@ function App() {
                   <LockKeyhole size={14} /> Private
                 </span>
 
-                <button
-                  type="button"
-                  className="upload-button"
-                  onClick={() => handleViewDocument(doc)}
-                >
-                  <Eye size={16} /> View
-                </button>
-
-                <button
-                  type="button"
-                  className="upload-button"
-                  onClick={() => handleDownloadDocument(doc)}
-                >
-                  <Download size={16} /> Download
-                </button>
-
-                <button
-                  type="button"
-                  className="upload-button"
-                  onClick={() => openShareForm(doc)}
-                >
-                  <Share2 size={16} /> Share / Manage Access
-                </button>
-
-                {/* DELETE DOCUMENT BUTTON */}
-                <button
-                  type="button"
-                  className="upload-button"
-                  onClick={() => handleDeleteDocument(doc)}
+                <div
                   style={{
-                    background: "#7f1d1d",
-                    border: "1px solid #b91c1c",
-                    color: "#fff"
+                    display: "flex",
+                    flexWrap: "wrap",
+                    gap: "8px",
+                    alignItems: "center",
+                    width: "100%"
                   }}
                 >
-                  <Trash2 size={16} /> Delete
-                </button>
+                  <button
+                    type="button"
+                    className="upload-button"
+                    onClick={() => handleViewDocument(doc)}
+                  >
+                    <Eye size={16} /> View
+                  </button>
+
+                  <button
+                    type="button"
+                    className="upload-button"
+                    onClick={() => handleDownloadDocument(doc)}
+                  >
+                    <Download size={16} /> Download
+                  </button>
+
+                  <button
+                    type="button"
+                    className="upload-button"
+                    onClick={() => openShareForm(doc)}
+                  >
+                    <Share2 size={16} /> Share / Manage Access
+                  </button>
+
+                  <button
+                    type="button"
+                    className="upload-button"
+                    onClick={() => handleDeleteDocument(doc)}
+                    style={{
+                      background: "#7f1d1d",
+                      border: "1px solid #b91c1c",
+                      color: "#fff"
+                    }}
+                  >
+                    <Trash2 size={16} /> Delete
+                  </button>
+                </div>
               </div>
             ))}
           </div>
