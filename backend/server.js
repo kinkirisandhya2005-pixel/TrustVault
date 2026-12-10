@@ -19,10 +19,12 @@ const app = express();
 // 1. MIDDLEWARE
 // ============================================
 
+// Allow local frontend and deployed Render frontend
 app.use(cors({
     origin: [
         "http://localhost:5173",
-        "http://127.0.0.1:5173"
+        "http://127.0.0.1:5173",
+        "https://trustvault-frontend-z3oh.onrender.com"
     ],
     exposedHeaders: ["Content-Disposition"]
 }));
