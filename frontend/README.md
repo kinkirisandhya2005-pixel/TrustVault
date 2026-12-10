@@ -1,122 +1,168 @@
-# TrustVault – Secure Document Management Platform
+# TrustVault – Frontend
 
-TrustVault is a secure document management platform that allows users to upload, view, download, share, and manage documents with permission-based access control.
+TrustVault is a secure document-sharing platform. This folder contains the frontend application, built using React.js and Vite.
 
-It also maintains an audit trail of document activities and uses SHA-256 hashing to help verify document integrity.
+## Overview
+
+The frontend provides an interface for users to manage their private documents, share files with other registered users, control permissions, and monitor document security.
+
+## Technologies Used
+
+| Technology | Purpose |
+|---|---|
+| React.js | Building the user interface |
+| Vite | Frontend development and build tool |
+| JavaScript | Application functionality |
+| CSS | Styling and layout |
+| Lucide React | Icons |
+| Fetch API | Communicating with backend APIs |
 
 ## Features
 
-- User registration and login
-- Secure document upload and storage
-- View and download documents
-- Share documents with other registered users
-- Permission-based access (View Only and View + Download)
-- Revoke document access
-- Shared With Me workspace
-- Document activity tracking
-- Audit trail with hash verification
-- Security Center for monitoring audit integrity
-
-## Technology Stack
-
-### Frontend
-- React.js
-- Vite
-- JavaScript
-- CSS
-- Lucide React
-
-### Backend
-- Node.js
-- Express.js
-- REST APIs
-- JWT Authentication
-- Multer
-
-### Database and Security
-- PostgreSQL
-- SHA-256 hashing
-- Role and permission-based access control
+- User registration and login.
+- Dashboard displaying document information.
+- Upload private documents.
+- View and download documents.
+- Share documents with other users.
+- Choose View Only or View + Download permissions.
+- Revoke document access.
+- View documents shared by other users.
+- Document integrity verification.
+- Audit Trail and Security Center.
+- Responsive navigation and document management interface.
 
 ## Project Structure
 
 ```text
-TrustVault/
-├── backend/
-│   ├── middleware/
-│   ├── routes/
-│   ├── uploads/
-│   ├── db.js
-│   └── server.js
-│
-├── frontend/
-│   ├── src/
-│   │   └── App.jsx
-│   ├── public/
-│   └── package.json
-│
-└── README.md
+frontend/
+|
+|-- public/
+|
+|-- src/
+|   |-- assets/
+|   |-- App.jsx
+|   |-- main.jsx
+|   |-- index.css
+|
+|-- index.html
+|-- package.json
+|-- package-lock.json
+|-- vite.config.js
 ```
 
-## Main Modules
+## Prerequisites
 
-1. Dashboard – Overview of document activities.
-2. My Documents – Manage uploaded documents.
-3. Shared With Me – Access documents shared by other users.
-4. Upload Document – Upload files to the workspace.
-5. Audit Trail – Track document activities.
-6. Security Center – Review audit integrity verification.
-7. Settings – Manage workspace settings.
+Install the following before running the frontend:
 
-## Security Features
+- Node.js
+- npm
 
-- JWT-based authentication.
-- SHA-256 document integrity checks.
-- Permission-based document access.
-- Document access revocation.
-- Audit event recording.
-- Hash-based audit-chain verification.
+## Installation
 
-## Testing
-
-The following features were tested:
-
-- Registration and login.
-- Document upload, viewing, and downloading.
-- Document sharing.
-- View-only and View + Download permissions.
-- Access revocation.
-- Shared document visibility.
-- Audit event recording.
-
-**Audit verification note:** The current test environment reports partially verified audit records because some older legacy records lack timestamp information required for verification. This does not by itself indicate tampering.
-
-## Running the Project
-
-### Backend
-
-```bash
-cd backend
-npm install
-node server.js
-```
-
-### Frontend
+Open a terminal inside the frontend folder:
 
 ```bash
 cd frontend
+```
+
+Install dependencies:
+
+```bash
 npm install
+```
+
+## Environment Configuration
+
+Create a `.env` file inside the frontend folder and configure the backend API URL:
+
+```env
+VITE_API_URL=http://127.0.0.1:5000/api
+```
+
+For deployment, configure `VITE_API_URL` with the deployed backend API URL.
+
+Do not commit private credentials or secret keys to GitHub.
+
+## Run the Application
+
+Start the development server:
+
+```bash
 npm run dev
 ```
 
-Open the frontend URL displayed by Vite in your browser.
+Open the application in your browser:
 
-## Project Goal
+```text
+http://localhost:5173
+```
 
-To provide a secure and organized workspace for document management with controlled sharing, integrity checking, and activity monitoring.
+## Build for Production
 
----
+Run:
 
-**Project Name:** TrustVault  
-**Category:** Full-Stack Web Application  
-**Status:** Developed and tested
+```bash
+npm run build
+```
+
+Vite generates the production build inside the `dist` folder.
+
+To preview the production build locally:
+
+```bash
+npm run preview
+```
+
+## Backend Integration
+
+The frontend communicates with the TrustVault Express.js backend through REST APIs.
+
+The backend handles:
+
+- Authentication and authorization.
+- Document uploads and storage.
+- Document viewing and downloading.
+- Sharing and permission management.
+- Access revocation.
+- Audit logging and verification.
+
+## Deployment
+
+The frontend is deployed using Render as a static site.
+
+Build command:
+
+```bash
+npm install && npm run build
+```
+
+Publish directory:
+
+```text
+dist
+```
+
+Live Application:
+
+https://trustvault-frontend-z3oh.onrender.com
+
+## Security Note
+
+Security-sensitive operations are enforced by the backend. Frontend controls are not treated as a substitute for server-side authorization.
+
+## Related Documentation
+
+- Main project documentation: [README.md](../README.md)
+- AI assistance and prompts: [PROMPTS.md](../PROMPTS.md)
+- Threat model and mitigations: [THREATS.md](../THREATS.md)
+
+## Author
+
+**Kinkiri Sandhya**
+
+Computer Science and Engineering  
+Sanskrithi School of Engineering
+
+## GitHub Repository
+
+[TrustVault – GitHub Repository](https://github.com/kinkirisandhya2005-pixel/TrustVault)
