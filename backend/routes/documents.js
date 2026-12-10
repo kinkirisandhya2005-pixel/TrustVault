@@ -9,9 +9,11 @@ const path = require("path");
 const authenticateToken = require("../middleware/auth");
 const upload = require("../middleware/upload");
 const pool = require("../db");
+const supabase = require("../supabase");
 
 const router = express.Router();
 
+const STORAGE_BUCKET = "trustvault-documents";
 const UPLOAD_DIR = path.resolve(__dirname, "..", "uploads");
 
 if (!fs.existsSync(UPLOAD_DIR)) {
@@ -43,42 +45,119 @@ function stableStringify(value) {
 }
 
 // ============================================
-// 2. SAFE FILE PATH RESOLVER
+// 2. SUPABASE STORAGE HELPERS
 // ============================================
 
-function resolveDocumentPath(storedPath) {
-    if (!storedPath || typeof storedPath !== "string") {
-        throw new Error("Document file path is invalid");
+function createSafeFileName(originalName) {
+    const baseName = path.basename(originalName || "document");
+
+    return baseName
+        .replace(/[^\w.\-() ]/g, "_")
+        .trim()
+        .replace(/\s+/g, "_") || "document";
+}
+
+function validateStoragePath(storagePath, ownerId) {
+    if (
+        typeof storagePath !== "string" ||
+        !storagePath.trim()
+    ) {
+        throw new Error("Document storage path is invalid");
     }
 
-    // Use only the stored filename, never trust a stored directory.
-    const fileName = path.basename(storedPath);
-    const filePath = path.resolve(UPLOAD_DIR, fileName);
-
-    const relativePath = path.relative(UPLOAD_DIR, filePath);
+    const parts = storagePath.split("/");
 
     if (
-        !fileName ||
-        relativePath.startsWith("..") ||
-        path.isAbsolute(relativePath)
+        parts.length < 2 ||
+        parts[0] !== String(ownerId) ||
+        parts.some(part => !part || part === "." || part === "..") ||
+        storagePath.includes("\\")
     ) {
-        throw new Error("Invalid document file path");
+        throw new Error("Invalid document storage path");
     }
 
-    if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
-        throw new Error("Stored document file does not exist");
+    return storagePath;
+}
+
+async function uploadToSupabase(
+    objectPath,
+    fileBuffer,
+    contentType
+) {
+    const { data, error } = await supabase.storage
+        .from(STORAGE_BUCKET)
+        .upload(objectPath, fileBuffer, {
+            contentType: contentType || "application/octet-stream",
+            upsert: false
+        });
+
+    if (error) {
+        throw new Error(`Supabase upload failed: ${error.message}`);
     }
 
-    return filePath;
+    return data;
+}
+
+async function downloadFromSupabase(storagePath, ownerId) {
+    const safePath = validateStoragePath(storagePath, ownerId);
+
+    const { data, error } = await supabase.storage
+        .from(STORAGE_BUCKET)
+        .download(safePath);
+
+    if (error || !data) {
+        throw new Error(
+            `Could not retrieve document from private storage: ${
+                error?.message || "File not found"
+            }`
+        );
+    }
+
+    return Buffer.from(await data.arrayBuffer());
+}
+
+async function removeFromSupabase(objectPath) {
+    if (!objectPath) return;
+
+    const { error } = await supabase.storage
+        .from(STORAGE_BUCKET)
+        .remove([objectPath]);
+
+    if (error) {
+        console.error("SUPABASE FILE CLEANUP ERROR:", error.message);
+    }
+}
+
+function removeTemporaryFile(filePath) {
+    if (filePath && fs.existsSync(filePath)) {
+        try {
+            fs.unlinkSync(filePath);
+        } catch (error) {
+            console.error("TEMP FILE CLEANUP ERROR:", error.message);
+        }
+    }
+}
+
+function setDocumentHeaders(res, document, disposition) {
+    const safeName = encodeURIComponent(document.file_name)
+        .replace(/['()]/g, character =>
+            `%${character.charCodeAt(0).toString(16).toUpperCase()}`
+        );
+
+    res.setHeader(
+        "Content-Type",
+        document.file_type || "application/octet-stream"
+    );
+
+    res.setHeader(
+        "Content-Disposition",
+        `${disposition}; filename*=UTF-8''${safeName}`
+    );
 }
 
 // ============================================
 // 3. AUDIT LOG HELPER
 // ============================================
-
-// If an existing transaction client is supplied,
-// the caller controls BEGIN, COMMIT and ROLLBACK.
-// Otherwise, this function creates its own transaction.
 
 async function createAuditLog(
     actorId,
@@ -95,7 +174,6 @@ async function createAuditLog(
             await client.query("BEGIN");
         }
 
-        // Serialize audit-chain writes.
         await client.query(
             "SELECT pg_advisory_xact_lock($1)",
             [20261208]
@@ -229,6 +307,7 @@ router.get("/", authenticateToken, async (req, res) => {
                 created_at
              FROM public.documents
              WHERE owner_id = $1
+             AND deleted_at IS NULL
              ORDER BY created_at DESC`,
             [req.user.userId]
         );
@@ -271,6 +350,7 @@ router.get("/shared", authenticateToken, async (req, res) => {
                 ON u.id = d.owner_id
              WHERE s.shared_with = $1
              AND s.revoked_at IS NULL
+             AND d.deleted_at IS NULL
              ORDER BY s.created_at DESC`,
             [req.user.userId]
         );
@@ -306,6 +386,7 @@ router.get("/view/:id", authenticateToken, async (req, res) => {
                 d.file_size
              FROM public.documents d
              WHERE d.id = $1
+             AND d.deleted_at IS NULL
              AND (
                 d.owner_id = $2
                 OR EXISTS (
@@ -328,9 +409,7 @@ router.get("/view/:id", authenticateToken, async (req, res) => {
         }
 
         const document = result.rows[0];
-        const filePath = resolveDocumentPath(document.storage_path);
 
-        // Do not send the document if audit logging fails.
         await createAuditLog(
             req.user.userId,
             document.id,
@@ -338,23 +417,14 @@ router.get("/view/:id", authenticateToken, async (req, res) => {
             { fileName: document.file_name }
         );
 
-        return res.sendFile(
-            filePath,
-            {
-                headers: {
-                    "Content-Type":
-                        document.file_type || "application/octet-stream",
-                    "Content-Disposition":
-                        "inline; filename*=UTF-8''" +
-                        encodeURIComponent(document.file_name)
-                }
-            },
-            error => {
-                if (error) {
-                    console.error("VIEW SEND ERROR:", error.message);
-                }
-            }
+        const fileBuffer = await downloadFromSupabase(
+            document.storage_path,
+            document.owner_id
         );
+
+        setDocumentHeaders(res, document, "inline");
+
+        return res.send(fileBuffer);
 
     } catch (error) {
         console.error("VIEW DOCUMENT ERROR:", error.message);
@@ -383,6 +453,7 @@ router.get("/download/:id", authenticateToken, async (req, res) => {
                 d.file_type
              FROM public.documents d
              WHERE d.id = $1
+             AND d.deleted_at IS NULL
              AND (
                 d.owner_id = $2
                 OR EXISTS (
@@ -405,9 +476,7 @@ router.get("/download/:id", authenticateToken, async (req, res) => {
         }
 
         const document = result.rows[0];
-        const filePath = resolveDocumentPath(document.storage_path);
 
-        // Do not send the document if audit logging fails.
         await createAuditLog(
             req.user.userId,
             document.id,
@@ -415,15 +484,14 @@ router.get("/download/:id", authenticateToken, async (req, res) => {
             { fileName: document.file_name }
         );
 
-        return res.download(
-            filePath,
-            document.file_name,
-            error => {
-                if (error) {
-                    console.error("DOWNLOAD SEND ERROR:", error.message);
-                }
-            }
+        const fileBuffer = await downloadFromSupabase(
+            document.storage_path,
+            document.owner_id
         );
+
+        setDocumentHeaders(res, document, "attachment");
+
+        return res.send(fileBuffer);
 
     } catch (error) {
         console.error("DOWNLOAD DOCUMENT ERROR:", error.message);
@@ -447,6 +515,9 @@ router.post(
     upload.single("document"),
     async (req, res) => {
         let client;
+        let uploadedObjectPath = null;
+        let transactionStarted = false;
+        let uploadCommitted = false;
 
         try {
             if (!req.file) {
@@ -463,9 +534,23 @@ router.post(
                 .update(fileBuffer)
                 .digest("hex");
 
+            const safeFileName = createSafeFileName(
+                req.file.originalname
+            );
+
+            uploadedObjectPath =
+                `${req.user.userId}/${crypto.randomUUID()}-${safeFileName}`;
+
+            await uploadToSupabase(
+                uploadedObjectPath,
+                fileBuffer,
+                req.file.mimetype
+            );
+
             client = await pool.connect();
 
             await client.query("BEGIN");
+            transactionStarted = true;
 
             const documentResult = await client.query(
                 `INSERT INTO public.documents
@@ -491,14 +576,13 @@ router.post(
                     req.file.originalname,
                     req.file.mimetype,
                     req.file.size,
-                    req.file.path,
+                    uploadedObjectPath,
                     fileHash
                 ]
             );
 
             const document = documentResult.rows[0];
 
-            // Audit entry is part of the same transaction.
             await createAuditLog(
                 req.user.userId,
                 document.id,
@@ -511,6 +595,8 @@ router.post(
             );
 
             await client.query("COMMIT");
+            transactionStarted = false;
+            uploadCommitted = true;
 
             return res.status(201).json({
                 success: true,
@@ -519,23 +605,22 @@ router.post(
             });
 
         } catch (error) {
-            if (client) {
+            if (client && transactionStarted) {
                 try {
                     await client.query("ROLLBACK");
                 } catch (rollbackError) {
-                    console.error("UPLOAD ROLLBACK ERROR:", rollbackError.message);
+                    console.error(
+                        "UPLOAD ROLLBACK ERROR:",
+                        rollbackError.message
+                    );
                 }
+            }
+
+            if (uploadedObjectPath && !uploadCommitted) {
+                await removeFromSupabase(uploadedObjectPath);
             }
 
             console.error("UPLOAD ERROR:", error.message);
-
-            if (req.file?.path && fs.existsSync(req.file.path)) {
-                try {
-                    fs.unlinkSync(req.file.path);
-                } catch (fileError) {
-                    console.error("UPLOAD FILE CLEANUP ERROR:", fileError.message);
-                }
-            }
 
             return res.status(500).json({
                 success: false,
@@ -545,6 +630,10 @@ router.post(
         } finally {
             if (client) {
                 client.release();
+            }
+
+            if (req.file?.path) {
+                removeTemporaryFile(req.file.path);
             }
         }
     }
@@ -565,6 +654,7 @@ router.get("/verify/:id", authenticateToken, async (req, res) => {
                 d.file_hash
              FROM public.documents d
              WHERE d.id = $1
+             AND d.deleted_at IS NULL
              AND (
                 d.owner_id = $2
                 OR EXISTS (
@@ -595,8 +685,10 @@ router.get("/verify/:id", authenticateToken, async (req, res) => {
             });
         }
 
-        const filePath = resolveDocumentPath(document.storage_path);
-        const fileBuffer = fs.readFileSync(filePath);
+        const fileBuffer = await downloadFromSupabase(
+            document.storage_path,
+            document.owner_id
+        );
 
         const currentHash = crypto
             .createHash("sha256")
@@ -605,7 +697,6 @@ router.get("/verify/:id", authenticateToken, async (req, res) => {
 
         const isVerified = currentHash === document.file_hash;
 
-        // Audit failure blocks the verification response.
         await createAuditLog(
             req.user.userId,
             document.id,
@@ -677,6 +768,7 @@ router.post("/share/:id", authenticateToken, async (req, res) => {
              FROM public.documents
              WHERE id = $1
              AND owner_id = $2
+             AND deleted_at IS NULL
              FOR UPDATE`,
             [req.params.id, sharedBy]
         );
@@ -809,6 +901,7 @@ router.post("/revoke/:id", authenticateToken, async (req, res) => {
              FROM public.documents
              WHERE id = $1
              AND owner_id = $2
+             AND deleted_at IS NULL
              FOR UPDATE`,
             [req.params.id, req.user.userId]
         );
@@ -896,7 +989,96 @@ router.post("/revoke/:id", authenticateToken, async (req, res) => {
 });
 
 // ============================================
-// 14. AUDIT CHECK
+// 14. DELETE DOCUMENT (SOFT DELETE)
+// ============================================
+
+router.delete("/delete/:id", authenticateToken, async (req, res) => {
+    let client;
+
+    try {
+        client = await pool.connect();
+
+        await client.query("BEGIN");
+
+        const result = await client.query(
+            `SELECT id, file_name
+             FROM public.documents
+             WHERE id = $1
+             AND owner_id = $2
+             AND deleted_at IS NULL
+             FOR UPDATE`,
+            [req.params.id, req.user.userId]
+        );
+
+        if (!result.rows.length) {
+            await client.query("ROLLBACK");
+
+            return res.status(404).json({
+                success: false,
+                message: "Document not found"
+            });
+        }
+
+        const document = result.rows[0];
+
+        await client.query(
+            `UPDATE public.documents
+             SET deleted_at = NOW()
+             WHERE id = $1`,
+            [document.id]
+        );
+
+        await client.query(
+            `UPDATE public.shares
+             SET revoked_at = NOW()
+             WHERE document_id = $1
+             AND revoked_at IS NULL`,
+            [document.id]
+        );
+
+        await createAuditLog(
+            req.user.userId,
+            document.id,
+            "DOCUMENT_DELETED",
+            { fileName: document.file_name },
+            client
+        );
+
+        await client.query("COMMIT");
+
+        return res.json({
+            success: true,
+            message: "Document deleted successfully"
+        });
+
+    } catch (error) {
+        if (client) {
+            try {
+                await client.query("ROLLBACK");
+            } catch (rollbackError) {
+                console.error(
+                    "DELETE ROLLBACK ERROR:",
+                    rollbackError.message
+                );
+            }
+        }
+
+        console.error("DELETE DOCUMENT ERROR:", error.message);
+
+        return res.status(500).json({
+            success: false,
+            message: "Could not delete document"
+        });
+
+    } finally {
+        if (client) {
+            client.release();
+        }
+    }
+});
+
+// ============================================
+// 15. AUDIT CHECK
 // ============================================
 
 router.get("/audit-check", authenticateToken, (req, res) => {
@@ -907,7 +1089,7 @@ router.get("/audit-check", authenticateToken, (req, res) => {
 });
 
 // ============================================
-// 15. AUDIT HISTORY
+// 16. AUDIT HISTORY
 // ============================================
 
 router.get("/audit", authenticateToken, async (req, res) => {
@@ -949,13 +1131,11 @@ router.get("/audit", authenticateToken, async (req, res) => {
 });
 
 // ============================================
-// 16. VERIFY AUDIT CHAIN
+// 17. VERIFY AUDIT CHAIN
 // ============================================
 
 router.get("/verify-audit", authenticateToken, async (req, res) => {
     try {
-        // Read the full chain for verification.
-        // Other users' event details are never returned.
         const result = await pool.query(
             `SELECT
                 id,
@@ -1000,8 +1180,6 @@ router.get("/verify-audit", authenticateToken, async (req, res) => {
                     : "BROKEN_CHAIN";
 
             } else {
-                // PostgreSQL timestamp values may be returned as Date.
-                // Convert back to the exact ISO format used during hashing.
                 const timestamp =
                     event.event_timestamp instanceof Date
                         ? event.event_timestamp.toISOString()
@@ -1050,7 +1228,6 @@ router.get("/verify-audit", authenticateToken, async (req, res) => {
             expectedPreviousHash = event.event_hash;
         }
 
-        // Get only this user's owned document IDs.
         const ownerDocuments = await pool.query(
             `SELECT id
              FROM public.documents
@@ -1079,7 +1256,6 @@ router.get("/verify-audit", authenticateToken, async (req, res) => {
             overallStatus = "VERIFIED";
         }
 
-        // Return detailed results only for this user's documents.
         const ownerEvents = verificationResults.filter(
             event => ownerIds.has(String(event.document_id))
         );
@@ -1117,7 +1293,7 @@ router.get("/verify-audit", authenticateToken, async (req, res) => {
 });
 
 // ============================================
-// 17. ROUTE LIST
+// 18. ROUTE LIST
 // ============================================
 
 console.log("DOCUMENT ROUTER MOUNTED:");

@@ -1,14 +1,15 @@
+
 import { useState, useEffect } from "react";
 import {
   ShieldCheck, LayoutDashboard, Files, Share2, UploadCloud,
   History, Settings, Search, Bell, LockKeyhole, FileText,
   Users, ShieldAlert, ArrowUpRight, File, CheckCircle,
   LogOut, Fingerprint, Shield, Globe, Plus, Sparkles,
-  Clock3, FolderOpen, Activity, Eye, Download, X
+  Clock3, FolderOpen, Activity, Eye, Download, X, Trash2
 } from "lucide-react";
 import "./App.css";
 
-const  API_URL = import.meta.env.VITE_API_URL || "http://127.0.0.1:5000/api";
+const API_URL = import.meta.env.VITE_API_URL || "http://127.0.0.1:5000/api";
 
 function App() {
   const [active, setActive] = useState("Dashboard");
@@ -707,6 +708,47 @@ function App() {
     }
   }
 
+  // DELETE MY DOCUMENT
+  async function handleDeleteDocument(doc) {
+    const confirmed = window.confirm(
+      `Are you sure you want to delete "${doc.file_name}"? This will also revoke all shared access.`
+    );
+
+    if (!confirmed) return;
+
+    try {
+      setMessage("Deleting document...");
+
+      const token = localStorage.getItem("trustvault_token");
+
+      const response = await fetch(
+        `${API_URL}/documents/delete/${doc.id}`,
+        {
+          method: "DELETE",
+          headers: {
+            Authorization: `Bearer ${token}`
+          }
+        }
+      );
+
+      const data = await response.json();
+
+      if (!response.ok) {
+        setMessage(data.message || "Could not delete document.");
+        return;
+      }
+
+      setMessage("Document deleted successfully.");
+
+      await fetchDocuments();
+      await fetchSharedDocuments();
+      await fetchAuditEvents();
+    } catch (error) {
+      console.error("Delete document error:", error);
+      setMessage("Could not connect to the backend.");
+    }
+  }
+
   // OPEN SHARE FORM
   function openShareForm(doc) {
     setShareDocument(doc);
@@ -1178,6 +1220,20 @@ function App() {
                   onClick={() => openShareForm(doc)}
                 >
                   <Share2 size={16} /> Share / Manage Access
+                </button>
+
+                {/* DELETE DOCUMENT BUTTON */}
+                <button
+                  type="button"
+                  className="upload-button"
+                  onClick={() => handleDeleteDocument(doc)}
+                  style={{
+                    background: "#7f1d1d",
+                    border: "1px solid #b91c1c",
+                    color: "#fff"
+                  }}
+                >
+                  <Trash2 size={16} /> Delete
                 </button>
               </div>
             ))}
