@@ -23,7 +23,7 @@ I used ChatGPT for the following activities:
 ### B. Frontend Development
 - Used ChatGPT to understand React.js and Vite.
 - Requested help with React components and dashboard design.
-- Developed the dashboard, My Documents, Shared With Me, Upload Document, Audit Trail, Security Center, and Settings sections.
+- Developed the Dashboard, My Documents, Shared With Me, Upload Document, Audit Trail, Security Center, and Settings sections.
 - Asked for help implementing document upload, view, download, sharing, and revocation interfaces.
 - Used ChatGPT to identify and fix frontend errors.
 
@@ -181,6 +181,22 @@ During development, I faced several technical problems. I used error messages, t
 - Configured the frontend as a static site on Render.
 - Set the required environment variables.
 - Checked deployment logs and tested the deployed application.
+
+### Problem 9: Incorrect AI-Generated Code Placement
+
+**Problem:** During development, an AI-generated suggestion mixed frontend verification logic with backend route code. The frontend and backend have different responsibilities, so placing the frontend logic inside the Express backend route file was incorrect.
+
+**How I identified it:**
+- Reviewed the suggested code and checked where it belonged in the project.
+- Identified that frontend API handling should remain in the React application.
+- Identified that authentication, document retrieval, and SHA-256 verification must be handled by the backend.
+
+**How I corrected it:**
+- Kept the frontend verification request in the React application.
+- Kept the document authorization and integrity-verification logic in the Express backend.
+- Tested the API response and document verification workflow again.
+
+**What I learned:** AI-generated code should not be copied blindly. I need to understand the project structure, review suggestions, identify mistakes, and test the final implementation.
 
 ## 5. My Contribution to the Project
 
