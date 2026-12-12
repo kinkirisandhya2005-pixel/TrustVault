@@ -1,4 +1,3 @@
-
 console.log("🔥 TRUSTVAULT DOCUMENTS ROUTER LOADED 🔥");
 
 const express = require("express");
@@ -218,7 +217,7 @@ async function createAuditLog(
                 created_at,
                 event_timestamp
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
             [
                 actorId,
                 documentId,
@@ -643,44 +642,94 @@ router.post(
 // 11. VERIFY DOCUMENT INTEGRITY
 // ============================================
 
-async function handleVerifyDocument(doc) {
-  const token = localStorage.getItem("trustvault_token");
+router.get("/verify/:id", authenticateToken, async (req, res) => {
+    try {
+        const result = await pool.query(
+            `SELECT
+                d.id,
+                d.owner_id,
+                d.file_name,
+                d.storage_path,
+                d.file_hash
+             FROM public.documents d
+             WHERE d.id = $1
+             AND d.deleted_at IS NULL
+             AND (
+                d.owner_id = $2
+                OR EXISTS (
+                    SELECT 1
+                    FROM public.shares s
+                    WHERE s.document_id = d.id
+                    AND s.shared_with = $2
+                    AND s.revoked_at IS NULL
+                    AND s.permission IN ('view', 'download')
+                )
+             )`,
+            [req.params.id, req.user.userId]
+        );
 
-  if (!token) {
-    setMessage("Please log in again.");
-    return;
-  }
-
-  try {
-    setMessage("Verifying document integrity...");
-
-    const response = await fetch(
-      `${API_URL}/documents/verify/${doc.id}`,
-      {
-        headers: {
-          Authorization: `Bearer ${token}`
+        if (!result.rows.length) {
+            return res.status(404).json({
+                success: false,
+                message: "Document not found or access denied"
+            });
         }
-      }
-    );
 
-    const data = await response.json();
+        const document = result.rows[0];
 
-    if (!response.ok || !data.success) {
-      setMessage(data.message || "Document verification failed.");
-      return;
+        if (!document.file_hash) {
+            return res.status(400).json({
+                success: false,
+                message: "Original SHA-256 hash is missing"
+            });
+        }
+
+        const fileBuffer = await downloadFromSupabase(
+            document.storage_path,
+            document.owner_id
+        );
+
+        const currentHash = crypto
+            .createHash("sha256")
+            .update(fileBuffer)
+            .digest("hex");
+
+        const isVerified = currentHash === document.file_hash;
+
+        await createAuditLog(
+            req.user.userId,
+            document.id,
+            "DOCUMENT_INTEGRITY_CHECKED",
+            {
+                fileName: document.file_name,
+                status: isVerified ? "VERIFIED" : "TAMPERED",
+                originalHash: document.file_hash,
+                currentHash
+            }
+        );
+
+        return res.json({
+            success: true,
+            documentId: document.id,
+            fileName: document.file_name,
+            originalHash: document.file_hash,
+            currentHash,
+            verified: isVerified,
+            status: isVerified ? "VERIFIED" : "TAMPERED",
+            message: isVerified
+                ? "Document integrity verified successfully"
+                : "Document has been modified or tampered with"
+        });
+
+    } catch (error) {
+        console.error("INTEGRITY VERIFICATION ERROR:", error.message);
+
+        return res.status(500).json({
+            success: false,
+            message: "Could not verify document integrity"
+        });
     }
-
-    setMessage(
-      data.verified
-        ? `VERIFIED: ${data.fileName} — Document integrity is valid.`
-        : `TAMPERED: ${data.fileName} — Document has been modified.`
-    );
-
-  } catch (error) {
-    console.error("Verification error:", error);
-    setMessage("Could not verify document integrity.");
-  }
-}
+});
 
 // ============================================
 // 12. SHARE DOCUMENT
@@ -767,12 +816,12 @@ router.post("/share/:id", authenticateToken, async (req, res) => {
                 shared_with,
                 permission
             )
-            VALUES ($1, $2, $3, $4)
-            ON CONFLICT (document_id, shared_with)
-            DO UPDATE SET
-                shared_by = EXCLUDED.shared_by,
-                permission = EXCLUDED.permission,
-                revoked_at = NULL`,
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (document_id, shared_with)
+             DO UPDATE SET
+                 shared_by = EXCLUDED.shared_by,
+                 permission = EXCLUDED.permission,
+                 revoked_at = NULL`,
             [
                 req.params.id,
                 sharedBy,
@@ -835,7 +884,7 @@ router.post("/revoke/:id", authenticateToken, async (req, res) => {
 
         await client.query("BEGIN");
 
-        // FIRST: Verify that the logged-in user owns the document
+        // Step 1: Verify document ownership
         const document = await client.query(
             `SELECT id
              FROM public.documents
@@ -855,7 +904,7 @@ router.post("/revoke/:id", authenticateToken, async (req, res) => {
             });
         }
 
-        // SECOND: Validate recipient email
+        // Step 2: Validate recipient email
         const normalizedEmail =
             typeof req.body?.email === "string"
                 ? req.body.email.trim().toLowerCase()
@@ -870,7 +919,7 @@ router.post("/revoke/:id", authenticateToken, async (req, res) => {
             });
         }
 
-        // THIRD: Find recipient
+        // Step 3: Find recipient
         const user = await client.query(
             `SELECT id
              FROM public.users
@@ -887,7 +936,7 @@ router.post("/revoke/:id", authenticateToken, async (req, res) => {
             });
         }
 
-        // FOURTH: Revoke active sharing
+        // Step 4: Revoke active access
         const revoke = await client.query(
             `UPDATE public.shares
              SET revoked_at = NOW()
@@ -907,7 +956,7 @@ router.post("/revoke/:id", authenticateToken, async (req, res) => {
             });
         }
 
-        // FIFTH: Record audit event
+        // Step 5: Record audit event
         await createAuditLog(
             req.user.userId,
             req.params.id,
@@ -949,6 +998,310 @@ router.post("/revoke/:id", authenticateToken, async (req, res) => {
     }
 });
 
+
+// ============================================
+// 14. DELETE DOCUMENT (SOFT DELETE)
+// ============================================
+
+router.delete("/delete/:id", authenticateToken, async (req, res) => {
+    let client;
+
+    try {
+        client = await pool.connect();
+
+        await client.query("BEGIN");
+
+        const result = await client.query(
+            `SELECT id, file_name
+             FROM public.documents
+             WHERE id = $1
+             AND owner_id = $2
+             AND deleted_at IS NULL
+             FOR UPDATE`,
+            [req.params.id, req.user.userId]
+        );
+
+        if (!result.rows.length) {
+            await client.query("ROLLBACK");
+
+            return res.status(404).json({
+                success: false,
+                message: "Document not found"
+            });
+        }
+
+        const document = result.rows[0];
+
+        await client.query(
+            `UPDATE public.documents
+             SET deleted_at = NOW()
+             WHERE id = $1`,
+            [document.id]
+        );
+
+        await client.query(
+            `UPDATE public.shares
+             SET revoked_at = NOW()
+             WHERE document_id = $1
+             AND revoked_at IS NULL`,
+            [document.id]
+        );
+
+        await createAuditLog(
+            req.user.userId,
+            document.id,
+            "DOCUMENT_DELETED",
+            { fileName: document.file_name },
+            client
+        );
+
+        await client.query("COMMIT");
+
+        return res.json({
+            success: true,
+            message: "Document deleted successfully"
+        });
+
+    } catch (error) {
+        if (client) {
+            try {
+                await client.query("ROLLBACK");
+            } catch (rollbackError) {
+                console.error(
+                    "DELETE ROLLBACK ERROR:",
+                    rollbackError.message
+                );
+            }
+        }
+
+        console.error("DELETE DOCUMENT ERROR:", error.message);
+
+        return res.status(500).json({
+            success: false,
+            message: "Could not delete document"
+        });
+
+    } finally {
+        if (client) {
+            client.release();
+        }
+    }
+});
+
+// ============================================
+// 15. AUDIT CHECK
+// ============================================
+
+router.get("/audit-check", authenticateToken, (req, res) => {
+    return res.json({
+        success: true,
+        message: "Audit route is working"
+    });
+});
+
+// ============================================
+// 16. AUDIT HISTORY
+// ============================================
+
+router.get("/audit", authenticateToken, async (req, res) => {
+    try {
+        const result = await pool.query(
+            `SELECT
+                a.id,
+                a.actor_id,
+                a.document_id,
+                a.action,
+                a.details,
+                a.created_at,
+                a.previous_hash,
+                a.event_hash,
+                a.event_timestamp
+             FROM public.audit_events a
+             WHERE a.document_id IN (
+                SELECT id
+                FROM public.documents
+                WHERE owner_id = $1
+             )
+             ORDER BY a.id DESC`,
+            [req.user.userId]
+        );
+
+        return res.json({
+            success: true,
+            auditLogs: result.rows
+        });
+
+    } catch (error) {
+        console.error("AUDIT HISTORY ERROR:", error.message);
+
+        return res.status(500).json({
+            success: false,
+            message: "Could not fetch audit history"
+        });
+    }
+});
+
+// ============================================
+// 17. VERIFY AUDIT CHAIN
+// ============================================
+
+router.get("/verify-audit", authenticateToken, async (req, res) => {
+    try {
+        const result = await pool.query(
+            `SELECT
+                id,
+                actor_id,
+                document_id,
+                action,
+                details,
+                previous_hash,
+                event_hash,
+                event_timestamp
+             FROM public.audit_events
+             ORDER BY id ASC`
+        );
+
+        const events = result.rows;
+
+        let expectedPreviousHash = "GENESIS";
+
+        let verifiedEvents = 0;
+        let legacyEvents = 0;
+        let tamperedEvents = 0;
+        let brokenLinks = 0;
+
+        const verificationResults = [];
+
+        for (const event of events) {
+            const previousHashValid =
+                event.previous_hash === expectedPreviousHash;
+
+            let eventHashValid = null;
+            let status;
+
+            if (!previousHashValid) {
+                brokenLinks++;
+            }
+
+            if (!event.event_timestamp) {
+                legacyEvents++;
+
+                status = previousHashValid
+                    ? "LEGACY_UNVERIFIABLE"
+                    : "BROKEN_CHAIN";
+
+            } else {
+                const timestamp =
+                    event.event_timestamp instanceof Date
+                        ? event.event_timestamp.toISOString()
+                        : new Date(event.event_timestamp).toISOString();
+
+                const auditData = {
+                    actorId: String(event.actor_id),
+                    documentId: String(event.document_id),
+                    action: event.action,
+                    details: event.details || {},
+                    timestamp,
+                    previousHash: event.previous_hash
+                };
+
+                const calculatedHash = crypto
+                    .createHash("sha256")
+                    .update(stableStringify(auditData))
+                    .digest("hex");
+
+                eventHashValid =
+                    event.event_hash === calculatedHash;
+
+                if (!previousHashValid) {
+                    tamperedEvents++;
+                    status = "BROKEN_CHAIN";
+
+                } else if (!eventHashValid) {
+                    tamperedEvents++;
+                    status = "TAMPERED";
+
+                } else {
+                    verifiedEvents++;
+                    status = "VERIFIED";
+                }
+            }
+
+            verificationResults.push({
+                id: event.id,
+                action: event.action,
+                document_id: event.document_id,
+                previous_hash_valid: previousHashValid,
+                event_hash_valid: eventHashValid,
+                status
+            });
+
+            expectedPreviousHash = event.event_hash;
+        }
+
+        const ownerDocuments = await pool.query(
+            `SELECT id
+             FROM public.documents
+             WHERE owner_id = $1`,
+            [req.user.userId]
+        );
+
+        const ownerIds = new Set(
+            ownerDocuments.rows.map(row => String(row.id))
+        );
+
+        const allLinksValid = brokenLinks === 0;
+
+        const allHashesVerified =
+            verifiedEvents === events.length;
+
+        let overallStatus;
+
+        if (tamperedEvents > 0 || brokenLinks > 0) {
+            overallStatus = "TAMPERED";
+
+        } else if (legacyEvents > 0) {
+            overallStatus = "PARTIALLY_VERIFIED";
+
+        } else {
+            overallStatus = "VERIFIED";
+        }
+
+        const ownerEvents = verificationResults.filter(
+            event => ownerIds.has(String(event.document_id))
+        );
+
+        return res.json({
+            success: true,
+
+            chainVerified:
+                allLinksValid &&
+                tamperedEvents === 0 &&
+                legacyEvents === 0,
+
+            status: overallStatus,
+
+            totalEvents: events.length,
+            verifiedEvents,
+            legacyEvents,
+            tamperedEvents,
+            brokenLinks,
+
+            allLinksValid,
+            allHashesVerified,
+
+            ownerEvents
+        });
+
+    } catch (error) {
+        console.error("AUDIT VERIFICATION ERROR:", error.message);
+
+        return res.status(500).json({
+            success: false,
+            message: "Could not verify audit chain"
+        });
+    }
+});
 
 // ============================================
 // 18. ROUTE LIST

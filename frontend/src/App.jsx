@@ -745,7 +745,7 @@ function App() {
       await fetchAuditEvents();
     } catch (error) {
       console.error("Delete document error:", error);
-      setMessage("Could not connect to the backend.");
+      setMessage("Could not connect to backend.");
     }
   }
 
@@ -869,6 +869,44 @@ function App() {
     } catch (error) {
       console.error("Download error:", error);
       setMessage("Could not download the document.");
+    }
+  }
+
+  // VERIFY DOCUMENT INTEGRITY
+  async function handleVerifyDocument(doc) {
+    const token = localStorage.getItem("trustvault_token");
+
+    if (!token) {
+      setMessage("Please log in again.");
+      return;
+    }
+
+    try {
+      setMessage("Verifying document integrity...");
+
+      const response = await fetch(
+        `${API_URL}/documents/verify/${doc.id}`,
+        {
+          headers: {
+            Authorization: `Bearer ${token}`
+          }
+        }
+      );
+
+      const data = await response.json();
+
+      if (!response.ok) {
+        setMessage(data.message || "Document verification failed.");
+        return;
+      }
+
+      setMessage(
+        `${data.fileName}: ${data.status} — ${data.message}`
+      );
+
+    } catch (error) {
+      console.error("Verification error:", error);
+      setMessage("Could not verify document integrity.");
     }
   }
 
@@ -1239,6 +1277,15 @@ function App() {
                     onClick={() => handleDownloadDocument(doc)}
                   >
                     <Download size={16} /> Download
+                  </button>
+
+                  {/* VERIFY INTEGRITY BUTTON */}
+                  <button
+                    type="button"
+                    className="upload-button"
+                    onClick={() => handleVerifyDocument(doc)}
+                  >
+                    <ShieldCheck size={16} /> Verify Integrity
                   </button>
 
                   <button
